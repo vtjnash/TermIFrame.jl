@@ -50,13 +50,16 @@ function bordered(lines::AbstractVector{<:AbstractString}, w::Int, h::Int,
     # `tl tm " "` + title + `" "` + bar + `tr` must total w, so the filler is
     # w - 5 - |title|.
     bar = string(tm)^max(0, w - 5 - rowwidth(t))
-    out = Row[faced(rowcat(string(tl, tm, " "), t, string(" ", bar, tr)), bw)]
+    # Each edge is pinned to its column, so a character in the pane that the
+    # terminal draws a column wider or narrower than measured moves the rest
+    # of its own line, not the border or the pane beside it.
+    out = Row[faced(rowcat(string(tl, tm, " "), t, pinned(string(" ", bar, tr))), bw)]
     for i in 1:(h - 2)
         c = i <= length(lines) ? lines[i] : ""
         g = i <= length(gutter) ? gutter[i] : ""
-        left = (isempty(g) || rowwidth(g) > 2) ? rowcat(faced(string(ml), bw), " ") :
-               rowpad(g, 2)
-        push!(out, rowcat(left, rowpad(rowfit(c, inner), inner), " ", faced(string(mr), bw)))
+        left = (isempty(g) || rowwidth(g) > 2) ? rowcat(faced(pinned(ml), bw), " ") :
+               pinned(rowpad(g, 2))
+        push!(out, rowcat(left, rowpad(rowfit(c, inner), inner), " ", faced(pinned(mr), bw)))
     end
     push!(out, faced(string(bl, string(bm)^max(0, w - 2), br), bw))
     out
