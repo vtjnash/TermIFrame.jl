@@ -15,7 +15,7 @@ import TermIFrame: mux, mux_cmd, mux_spawn, mux_line, bundled_tmux, standalone,
     mux_continue!, mux_relay!, mux_sync!, mux_ask, mux_capture, mux_pane_state,
     CopyMode, copy_selected, mux_paste, mux_brackets, mux_resize, mux_keys,
     mux_close, MUX_PIPE, MUX_BELLS, MUX_TITLES, MUX_DEAD, pipe_session, mux_version,
-    bordered, iframe_wheel!, page_keys!, iframe_drag!, retarget_mouse, WHEEL_ROWS, DRAG_SCROLL, PAUSE_AFTER,
+    bordered, scrollthumb, thumbglyph, iframe_wheel!, page_keys!, iframe_drag!, retarget_mouse, WHEEL_ROWS, DRAG_SCROLL, PAUSE_AFTER,
     ESCAPE, unescaped, reopened, mux_return_hook!, host_tty
 
 import TermInput
@@ -207,6 +207,25 @@ end
     @test passthrough("\e[2J\e[H") == String[]
 end
 
+@testset "the scroll bar's thumb" begin
+    # Everything fits: no thumb, so no scroll bar.
+    @test isempty(scrollthumb(1, 10, 10, 10)) && isempty(scrollthumb(1, 10, 3, 10))
+    @test isempty(scrollthumb(1, 10, 100, 0))
+    # A share of the track as the window is of the whole, at least a row.
+    @test length(scrollthumb(1, 10, 20, 10)) == 5
+    @test length(scrollthumb(1, 10, 10_000, 10)) == 1
+    # At either end exactly when the window is, and off both while it is not.
+    @test first(scrollthumb(1, 10, 100, 10)) == 1
+    @test last(scrollthumb(91, 10, 100, 10)) == 10
+    @test last(scrollthumb(90, 10, 100, 10)) < 10
+    @test first(scrollthumb(2, 10, 100, 10)) > 1
+    # A top past the end is the end.
+    @test scrollthumb(500, 10, 100, 10) == scrollthumb(91, 10, 100, 10)
+    # And it moves only down as the window does.
+    ps = [first(scrollthumb(t, 10, 100, 10)) for t in 1:91]
+    @test issorted(ps) && all(p -> 1 <= p <= 10, ps)
+end
+
 # The measuring these draw against is `TermInput`'s, and so is its suite:
 # `rowwidth`, `rowfit`, `rowpad` and `verbatim` are tested where they live.
 # What is below is this package's use of them.
@@ -247,6 +266,14 @@ end
     @test startswith(String(rs[2]), ml * " one")
     @test startswith(String(rs[3]), "💬two") && occursin("\e[36m💬", ansi(rs[3]))
     @test startswith(String(rs[4]), ml * " three")
+    # A thumb is the right border drawn heavier on its rows, and only on them:
+    # the rows keep their width and the box keeps its column.
+    mr = TermIFrame.boxstyle().mid.right
+    rs = bordered(["one", "two", "three"], 20, 6, "t"; thumb = 2:3)
+    @test all(rowwidth(r) == 20 for r in rs)
+    @test [last(String(r)) for r in rs[2:5]] ==
+          [mr, thumbglyph(mr), thumbglyph(mr), mr]
+    @test thumbglyph('│') == '┃' && thumbglyph('|') == '#' && thumbglyph('║') == '█'
     # The faces a host passes paint the whole iframe, border and footer: the
     # footer painted from the global while the border took the argument would
     # be one box in two sets of faces.
@@ -256,6 +283,16 @@ end
     @test length(rs) == 6 && all(rowwidth(r) == 30 for r in rs)
     @test startswith(ansi(rs[1]), "\e[32m") && startswith(ansi(rs[end]), "\e[32m")
     @test !any(r -> occursin("\e[2m", ansi(r)), rs)
+    # The thumb is drawn while the view is back in the history, and asked for.
+    f = IFrame("n", "t")
+    f.history = 100
+    edge(rs) = [last(String(r)) for r in rs[2:end - 2]]
+    mr = TermIFrame.boxstyle().mid.right
+    @test all(==(mr), edge(iframe_rows(f, 30, 10; scrollbar = true)))
+    f.scroll = 100
+    @test all(==(mr), edge(iframe_rows(f, 30, 10)))
+    e = edge(iframe_rows(f, 30, 10; scrollbar = true))
+    @test first(e) == thumbglyph(mr) && last(e) == mr
 end
 
 @testset "a captured row stands on its own" begin

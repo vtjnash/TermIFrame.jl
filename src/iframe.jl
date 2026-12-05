@@ -479,7 +479,7 @@ end
 
 """
     iframe_rows(f, w, h; focused = true, note = nothing, box = boxstyle(),
-                chrome = CHROME[]) -> Vector{Row}
+                chrome = CHROME[], scrollbar = false) -> Vector{Row}
 
 The whole iframe: `h` rows of exactly `w` display columns, border and footer
 included, each a `TermInput.Row` for its `frame_bytes`. A row of the child's
@@ -489,19 +489,31 @@ to, so it is taken at that width and never measured. `note` overrides
 [`iframe_note`](@ref), which is how a host puts its own keys on the last row.
 `focused`, `box` and `chrome` are [`bordered`](@ref)'s, and the footer is
 painted in the same `chrome`.
+
+`scrollbar` draws a thumb over the right border while the view is back in the
+history - scrolled, or in copy mode somewhere above the live screen - where it
+is: the screen's share of the history and the screen together, at its place in
+them. Not on the live screen, which is always at the bottom and says nothing
+by being there, and not on the alternate screen, which has no history of its
+own.
 """
 function iframe_rows(f::IFrame, w::Int, h::Int; focused::Bool = true,
-                     note = nothing, box = boxstyle(), chrome = CHROME[])
+                     note = nothing, box = boxstyle(), chrome = CHROME[],
+                     scrollbar::Bool = false)
     # The child's title after the host's: the host's says which session this
     # is, the child's what is going on in it - an agent names its conversation
     # there. Cut from the right by `bordered`, so the host's is what stays.
     title = isempty(f.childtitle) ? f.title : string(f.title, "  \u00b7  ", f.childtitle)
     inner = max(0, w - 4)
+    n = max(0, h - 3)
+    back = f.copy === nothing ? f.scroll : f.copy.scroll
+    thumb = scrollbar && !f.alt && back > 0 ?
+            scrollthumb(f.history - back + 1, n, f.history + n, n) : 1:0
     body = bordered(Row[verbatim(l, inner) for l in f.frame], w, h - 1, title;
-                    focused, box, chrome)
-    n = note === nothing ? iframe_note(f) : note
-    n === nothing && (n = f.name)
-    rows = vcat(body, Row[faced(rowfit(n, w), chrome.quiet)])
+                    focused, box, chrome, thumb)
+    say = note === nothing ? iframe_note(f) : note
+    say === nothing && (say = f.name)
+    rows = vcat(body, Row[faced(rowfit(say, w), chrome.quiet)])
     while length(rows) < h
         push!(rows, row(""))
     end
