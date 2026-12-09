@@ -92,13 +92,13 @@ end
         # What `Ncurses_jll` did to `ENV` is undone: the whole of it, or what
         # it appended to the user's.
         withenv("TERMINFO_DIRS" => ti) do
-            @test !haskey(TermIFrame.own_env(), "TERMINFO_DIRS")
+            @test !haskey(TermIFrame.mux_env(), "TERMINFO_DIRS")
         end
         withenv("TERMINFO_DIRS" => ":/mine:" * ti) do
-            @test TermIFrame.own_env()["TERMINFO_DIRS"] == ":/mine"
+            @test TermIFrame.mux_env()["TERMINFO_DIRS"] == ":/mine"
         end
         withenv("TERMINFO_DIRS" => "/mine") do
-            @test TermIFrame.own_env()["TERMINFO_DIRS"] == "/mine"
+            @test TermIFrame.mux_env()["TERMINFO_DIRS"] == "/mine"
         end
         c = mux_cmd("-V")
         @test !any(kv -> occursin(ti, kv), c.env)
@@ -111,6 +111,17 @@ end
             @test isfile(TermIFrame.elf_interp(bundled_tmux()))
             @test success(c)
         end
+        # A host's own over all of it.
+        TermIFrame.MUX_SET[] = ["TIF_HOST" => "/run/link", "TERMINFO_DIRS" => "/its"]
+        try
+            e = TermIFrame.mux_env()
+            @test e["TIF_HOST"] == "/run/link" && e["TERMINFO_DIRS"] == "/its"
+            @test string("TIF_HOST=/run/link") in mux_cmd("-V").env
+        finally
+            TermIFrame.MUX_SET[] = Pair{String,String}[]
+        end
+        # Nothing is for tmux alone where its loader takes the library path.
+        Sys.islinux() && @test isempty(TermIFrame.tmux_only())
         # Except a client drawing on a terminal, which reads its description.
         @test haskey(ENV, "TERMINFO_DIRS") && string("TERMINFO_DIRS=", ENV["TERMINFO_DIRS"]) in
               mux_cmd("attach"; terminal = true).env
@@ -404,10 +415,82 @@ else
             @test get(env, "LD_LIBRARY_PATH", nothing) == get(ENV, "LD_LIBRARY_PATH", nothing)
             @test get(env, "PATH", nothing) == get(ENV, "PATH", nothing)
             @test get(env, "TERMINFO_DIRS", nothing) ==
-                  get(TermIFrame.own_env(), "TERMINFO_DIRS", nothing)
+                  get(TermIFrame.mux_env(), "TERMINFO_DIRS", nothing)
         finally
             run(pipeline(ignorestatus(mux_cmd("-L", sock, "kill-server")); stderr = devnull))
             rm(out; force = true)
+        end
+    end
+
+    @testset "a session of ours starts with our environment, whatever the server's" begin
+        n = mux_name(P, "test", "env")
+        out = tempname()
+        mux_kill(n)
+        # What some other login left in the server, and what this host hands
+        # its panes; neither is in this process's `ENV`. A session held open
+        # first, since a server is what holds a global environment.
+        hold = n * "-hold"
+        @test first(mux_start(hold, pwd(), "sleep 60"))
+        @test first(mux("set-environment", "-g", "TIF_SERVERS", "theirs"))
+        TermIFrame.MUX_SET[] = ["TIF_HOST" => "/run/link"]
+        try
+            @test first(mux_start(n, pwd(), "env > $out.tmp; mv $out.tmp $out; sleep 60";
+                                  set = ["TIF_SET" => "it's"]))
+            for _ in 1:100
+                isfile(out) && break
+                sleep(0.05)
+            end
+            env = Dict(split(l, '='; limit = 2) for l in eachline(out) if occursin('=', l))
+            @test env["TIF_HOST"] == "/run/link" && env["TIF_SET"] == "it's"
+            @test !haskey(env, "TIF_SERVERS")
+            @test env["PATH"] == ENV["PATH"]
+            # On the session, so a window opened in it later has it too.
+            ok, s = mux("show-environment", "-t=" * n)
+            @test occursin("TIF_HOST=/run/link", s) && occursin("-TIF_SERVERS", s)
+            # And the server's is left alone.
+            @test strip(last(mux("show-environment", "-g", "TIF_SERVERS"))) == "TIF_SERVERS=theirs"
+        finally
+            TermIFrame.MUX_SET[] = Pair{String,String}[]
+            mux("set-environment", "-g", "-u", "TIF_SERVERS")
+            mux_kill(n); mux_kill(hold)
+            rm(out; force = true)
+        end
+    end
+
+    @testset "what the server was started with for tmux alone is taken back" begin
+        # Where there is no loader to give the library path to, it is in the
+        # environment of the client that starts the server, and so in the
+        # server's global one; it is taken out of that by its value. Forced
+        # here, on a server that had it put there by hand.
+        bundled_tmux() === nothing || !isempty(get(ENV, MUX_ENV[], "")) ||
+        TermIFrame.bundled_loader() === nothing || begin
+            saved = TermIFrame.BUNDLED_LOADER[]
+            TermIFrame.BUNDLED_LOADER[] = nothing
+            n = mux_name(P, "test", "global")
+            hold = n * "-hold"
+            try
+                @test first(mux_start(hold, pwd(), "sleep 60"))
+                only = TermIFrame.tmux_only()
+                @test haskey(only, "LD_LIBRARY_PATH")
+                @test first(mux("set-environment", "-g", "LD_LIBRARY_PATH", only["LD_LIBRARY_PATH"]))
+                @test first(mux_start(n, pwd(), "sleep 60"))
+                ok, s = mux("show-environment", "-g", "LD_LIBRARY_PATH")
+                @test strip(s) == (haskey(ENV, "LD_LIBRARY_PATH") ?
+                    string("LD_LIBRARY_PATH=", ENV["LD_LIBRARY_PATH"]) : "-LD_LIBRARY_PATH") ||
+                    (!ok && !haskey(ENV, "LD_LIBRARY_PATH"))
+                # Anything else there is somebody's, and stays.
+                @test first(mux("set-environment", "-g", "LD_LIBRARY_PATH", "/theirs"))
+                mux_kill(n)
+                @test first(mux_start(n, pwd(), "sleep 60"))
+                @test strip(last(mux("show-environment", "-g", "LD_LIBRARY_PATH"))) ==
+                      "LD_LIBRARY_PATH=/theirs"
+            finally
+                TermIFrame.BUNDLED_LOADER[] = saved
+                haskey(ENV, "LD_LIBRARY_PATH") ?
+                    mux("set-environment", "-g", "LD_LIBRARY_PATH", ENV["LD_LIBRARY_PATH"]) :
+                    mux("set-environment", "-g", "-u", "LD_LIBRARY_PATH")
+                mux_kill(n); mux_kill(hold)
+            end
         end
     end
 

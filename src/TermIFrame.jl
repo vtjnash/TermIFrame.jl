@@ -73,7 +73,7 @@ import TermInput: WHEEL_ROWS
 # and the iframe itself.
 export mux_bin, no_mux, mux_name, mux_alive, mux_start, mux_kill, mux_tag!,
        mux_rename, mux_sessions, mux_list, MuxRow, mux_seen!, mux_ring!,
-       mux_attach, mux_bg!, MUX_ENV, MUX_OLDER
+       mux_attach, mux_bg!, MUX_ENV, MUX_SET, MUX_OLDER
 export MuxClient, mux_wait, mux_pipe, mux_pipe_open, mux_pipe_close
 export IFrame, iframe, iframe_box, iframe_origin, iframe_sync!, iframe_cursor,
        iframe_note, iframe_rows, iframe_input!, iframe_discard!, iframe_send!,
@@ -85,7 +85,7 @@ export IFrame, iframe, iframe_box, iframe_origin, iframe_sync!, iframe_cursor,
 # iframe never does. `import TermIFrame: bordered` where they are wanted.
 # `public` is 1.11's, so it is parsed only where it exists.
 @static if VERSION >= v"1.11.0-DEV.469"
-    eval(Meta.parse("""public mux, mux_cmd, mux_spawn, mux_line, bundled_tmux,
+    eval(Meta.parse("""public mux, mux_cmd, mux_env, mux_session_env, mux_spawn, mux_line, bundled_tmux,
         standalone, MUX_BG, MuxProto, mux_feed!, mux_unescape, passthrough,
         mux_open, mux_continue!, mux_relay!, mux_sync!, mux_ask, mux_capture,
         mux_pane_state, CopyMode, copy_selected, mux_paste, mux_brackets,

@@ -82,7 +82,7 @@ no_mux() = isempty(get(ENV, MUX_ENV[], "")) ?
 
 The command that runs the multiplexer with `args` appended, or `nothing` when
 there is none to run. The same two places as [`mux_bin`](@ref), in the same
-order, and the environment of [`own_env`](@ref) for either.
+order, and the environment of [`mux_env`](@ref) for either.
 
 Built here rather than interpolated from a path at each call site, because for
 the bundled binary a path is not enough - it gets `libutf8proc.so.3: cannot
@@ -93,8 +93,8 @@ pane with, and a variable set to find tmux's libraries is then in every shell,
 agent and editor in every pane - Julia's own `lib/julia` first on
 `LD_LIBRARY_PATH`, its libstdc++ and libcurl ahead of the system's, for as
 long as the server runs (2026-12-09). So the libraries go to the loader as an
-argument ([`bundled_loader`](@ref)), and the environment is this process's
-own, less what `Ncurses_jll` added to it ([`own_env`](@ref)).
+argument ([`bundled_loader`](@ref)), and the environment is the one meant
+for the panes ([`mux_env`](@ref)).
 
 `terminal` is for a client that draws on the terminal it is run from, the full
 screen `attach`: that one reads the terminal's description, and the bundled
@@ -107,34 +107,82 @@ panes get, since there is nothing to attach to until a server is running.
 function mux_cmd(args::AbstractString...; terminal::Bool = false)
     a = collect(String, args)
     b = get(ENV, MUX_ENV[], "")
-    isempty(b) || return isfile(b) ? setenv(`$b $a`, own_env()) : nothing
+    isempty(b) || return isfile(b) ? setenv(`$b $a`, mux_env()) : nothing
     bundled_tmux() === nothing && return nothing
     jll = tmux_jll.tmux()
-    env = Dict{String,String}(split(kv, '='; limit = 2) for kv in jll.env)
+    env = mux_env(; terminal)
     ld = bundled_loader()
-    if ld === nothing
-        # No loader to hand the path to: the JLL's own `Cmd`, whose library
-        # path the server keeps. On macOS that is `DYLD_FALLBACK_LIBRARY_PATH`,
-        # which the system strips from the environment of the protected shells
-        # a pane starts in.
-        terminal || drop_terminfo!(env)
-        return setenv(`$(jll.exec) $a`, env)
-    end
-    libs = get(env, "LD_LIBRARY_PATH", "")
-    setenv(`$ld --library-path $libs $(jll.exec) $a`, terminal ? copy(ENV) : own_env())
+    ld === nothing || return setenv(
+        `$ld --library-path $(get(jll_env(jll), "LD_LIBRARY_PATH", "")) $(jll.exec) $a`, env)
+    # No loader to hand the path to: the JLL's library path in the
+    # environment, where a server started by this keeps it until
+    # `mux_start` takes it out of the global environment.
+    setenv(`$(jll.exec) $a`, merge!(env, tmux_only()))
 end
 
 """
-    own_env() -> Dict{String,String}
-
-`ENV` without the entry `Ncurses_jll` adds to `TERMINFO_DIRS` when it is
-loaded - appended, or the whole of it where there was none - which every
-program this process starts would otherwise carry, and every pane of a server
-one of them started: a `TERMINFO_DIRS` with no empty entry in it replaces the
-places the system's ncurses looks, so a pane's programs would read the
-artifact's database and not the system's.
+The variables a host hands every tmux this process runs, on top of `ENV`, as
+`name => value` pairs - and so the environment of a server one of them starts,
+which is every pane's after it, whoever's client asks for the pane. Empty
+until the host sets it; what goes here is what should outlast the process,
+such as a path to a link the host keeps pointed at something live.
 """
-own_env() = drop_terminfo!(Dict{String,String}(ENV))
+const MUX_SET = Ref(Pair{String,String}[])
+
+"""
+    mux_env(; terminal = false) -> Dict{String,String}
+
+The environment every tmux this process runs is given: `ENV` with
+[`MUX_SET`](@ref) over it, less the entry `Ncurses_jll` adds to
+`TERMINFO_DIRS` when it is loaded - appended, or the whole of it where there
+was none.
+
+Every client and not only the one that starts the server, because which one
+that is cannot be known before it runs, and because the others are not
+nothing either: one that makes or attaches to a session copies the variables
+on tmux's `update-environment` list into it. It is what a session of ours is
+made to hold over whatever the server has ([`mux_start`](@ref)).
+
+`TERMINFO_DIRS` because one with no empty entry in it replaces the places the
+system's ncurses looks, so a pane's programs would read the artifact's
+database and not the system's. `terminal` keeps it, for the client that needs
+it ([`mux_cmd`](@ref)).
+"""
+function mux_env(; terminal::Bool = false)
+    env = Dict{String,String}(ENV)
+    terminal || drop_terminfo!(env)
+    for (k, v) in MUX_SET[]
+        env[k] = v
+    end
+    env
+end
+
+jll_env(jll::Cmd) = Dict{String,String}(split(kv, '='; limit = 2) for kv in jll.env)
+
+"""
+    tmux_only() -> Dict{String,String}
+
+What the bundled binary is run with that is for it alone: the JLL's library
+path, where there is no loader to hand it to as an argument
+([`bundled_loader`](@ref)) - `DYLD_FALLBACK_LIBRARY_PATH` on macOS,
+`LD_LIBRARY_PATH` on FreeBSD. Empty on Linux, and for any other binary.
+
+A server started with it holds it in its global environment, which is every
+pane's, so [`mux_start`](@ref) takes it out ([`mux_session_env`](@ref)) - by
+value, so that a server holding anything else, which this did not start, is
+left as it is.
+"""
+function tmux_only()
+    out = Dict{String,String}()
+    (isempty(get(ENV, MUX_ENV[], "")) && bundled_tmux() !== nothing &&
+     bundled_loader() === nothing) || return out
+    theirs = jll_env(tmux_jll.tmux())
+    for k in ("LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+        v = get(theirs, k, nothing)
+        v === nothing || v == get(ENV, k, nothing) || (out[k] = v)
+    end
+    out
+end
 
 function drop_terminfo!(env::Dict{String,String})
     v = get(env, "TERMINFO_DIRS", nothing)
@@ -352,8 +400,12 @@ Detached is what makes this reusable: the session exists whether or not anyone
 is looking at it, so attaching is a separate decision made later, possibly
 several times.
 
-`set` is [`standalone`](@ref)'s: what the program is to be handed, whatever
-the server holds.
+The session's environment is made [`mux_env`](@ref)'s, with `set`'s
+`name => value` pairs over it, before `cmd` starts, so it is what `cmd` and
+every window opened in the session later start with, whatever the server
+holds: a server keeps the environment of the client that started it, which on
+a server this process did not start is somebody else's, from some other login
+([`mux_session_env`](@ref)).
 
 A child that exits leaves its pane behind (`remain-on-exit`), whatever its
 status: what it said is still there to be read, and [`mux_list`](@ref) says
@@ -392,15 +444,65 @@ function mux_start(name::AbstractString, dir::AbstractString, cmd::AbstractStrin
     t = string("=", name, ":")
     mux("set-option", "-w", "-t", t, "remain-on-exit", "on")
     mux("set-option", "-w", "-t", t, "remain-on-exit-format", "")
+    mux_session_env(name, merge!(mux_env(), Dict{String,String}(set)))
     isempty(pipe) || mux_pipe_open(pipe)
     mux_seed(strip(out))
     # One trailing argument, so tmux hands the whole thing to a shell. Passing
     # it pre-split would make the caller quote for a shell it cannot see.
-    ok, err = mux("respawn-pane", "-k", "-t", t, "-c", dir, standalone(cmd; set))
+    ok, err = mux("respawn-pane", "-k", "-t", t, "-c", dir, String(cmd))
     ok && return (true, "")
     mux_kill(name)
     (false, isempty(err) ? "could not start session" : err)
 end
+
+"""
+    mux_session_env(name, env) -> Bool
+
+Make what session `name` starts a program with `env`, whatever the server's
+global environment holds: each variable whose value differs from the
+server's is set on the session, and each the server has and `env` does not is
+marked there to be removed (`set-environment -r`), which tmux does before it
+starts anything in the session. On a server started with `env` there is
+nothing to do.
+
+And first the global environment, which is what every pane of every other
+client starts with: a variable that holds what was meant for the bundled
+binary alone ([`tmux_only`](@ref)) is put back to what `ENV` holds. Called
+straight after the `new-session` that started the server, if one did.
+
+Not the variables tmux sets on every pane itself ([`SESSION_OWN`](@ref)), and
+not a value with a newline in it, which a command down the pipe cannot carry.
+"""
+function mux_session_env(name::AbstractString, env::AbstractDict)
+    ok, out = mux("show-environment", "-g")
+    ok || return false
+    global_env = Dict{String,String}()
+    for l in eachsplit(out, '\n')
+        m = match(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", l)
+        m === nothing || (global_env[m[1]] = m[2])
+    end
+    cmds = Vector{String}[]
+    for (k, v) in tmux_only()
+        get(global_env, k, nothing) == v || continue
+        own = get(ENV, k, nothing)
+        push!(cmds, own === nothing ? ["set-environment", "-g", "-u", k] :
+                                      ["set-environment", "-g", k, own])
+        own === nothing ? delete!(global_env, k) : (global_env[k] = own)
+    end
+    t = "-t=" * name
+    for (k, v) in env
+        (k in SESSION_OWN || occursin('\n', v) || get(global_env, k, nothing) == v) && continue
+        push!(cmds, ["set-environment", t, k, v])
+    end
+    for k in keys(global_env)
+        (k in SESSION_OWN || haskey(env, k)) && continue
+        push!(cmds, ["set-environment", t, "-r", k])
+    end
+    isempty(cmds) || first(mux(cmds))
+end
+
+"""What tmux sets on every pane it starts, whatever the environment says."""
+const SESSION_OWN = ("TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "PWD")
 
 """
     standalone(cmd; set) -> String
