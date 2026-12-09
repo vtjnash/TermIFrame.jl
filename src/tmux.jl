@@ -78,22 +78,128 @@ no_mux() = isempty(get(ENV, MUX_ENV[], "")) ?
     "no tmux: \$$(MUX_ENV[]) names no file"
 
 """
-    mux_cmd(args...) -> Cmd | Nothing
+    mux_cmd(args...; terminal = false) -> Cmd | Nothing
 
 The command that runs the multiplexer with `args` appended, or `nothing` when
 there is none to run. The same two places as [`mux_bin`](@ref), in the same
-order.
+order, and the environment of [`own_env`](@ref) for either.
 
 Built here rather than interpolated from a path at each call site, because for
-the bundled binary a path is not enough: `tmux_jll` carries its own libraries
-and terminfo in the environment of the `Cmd` it hands out, and the path alone
-gets `libutf8proc.so.3: cannot open shared object file`.
+the bundled binary a path is not enough - it gets `libutf8proc.so.3: cannot
+open shared object file` - and what it is missing must reach the binary and
+nothing under it. A tmux that starts a server hands that server its own
+environment, the server copies it into the global environment it starts every
+pane with, and a variable set to find tmux's libraries is then in every shell,
+agent and editor in every pane - Julia's own `lib/julia` first on
+`LD_LIBRARY_PATH`, its libstdc++ and libcurl ahead of the system's, for as
+long as the server runs (2026-12-09). So the libraries go to the loader as an
+argument ([`bundled_loader`](@ref)), and the environment is this process's
+own, less what `Ncurses_jll` added to it ([`own_env`](@ref)).
+
+`terminal` is for a client that draws on the terminal it is run from, the full
+screen `attach`: that one reads the terminal's description, and the bundled
+ncurses looks for it only where `Ncurses_jll` points `TERMINFO_DIRS` - its own
+compiled-in place is the build machine's. Nothing else reads terminfo since
+tmux 3.2, when the client began sending the server what it read, so nothing
+else is given it - and that one never starts the server whose environment the
+panes get, since there is nothing to attach to until a server is running.
 """
-function mux_cmd(args::AbstractString...)
+function mux_cmd(args::AbstractString...; terminal::Bool = false)
     a = collect(String, args)
     b = get(ENV, MUX_ENV[], "")
-    isempty(b) || return isfile(b) ? `$b $a` : nothing
-    bundled_tmux() === nothing ? nothing : `$(tmux_jll.tmux()) $a`
+    isempty(b) || return isfile(b) ? setenv(`$b $a`, own_env()) : nothing
+    bundled_tmux() === nothing && return nothing
+    jll = tmux_jll.tmux()
+    env = Dict{String,String}(split(kv, '='; limit = 2) for kv in jll.env)
+    ld = bundled_loader()
+    if ld === nothing
+        # No loader to hand the path to: the JLL's own `Cmd`, whose library
+        # path the server keeps. On macOS that is `DYLD_FALLBACK_LIBRARY_PATH`,
+        # which the system strips from the environment of the protected shells
+        # a pane starts in.
+        terminal || drop_terminfo!(env)
+        return setenv(`$(jll.exec) $a`, env)
+    end
+    libs = get(env, "LD_LIBRARY_PATH", "")
+    setenv(`$ld --library-path $libs $(jll.exec) $a`, terminal ? copy(ENV) : own_env())
+end
+
+"""
+    own_env() -> Dict{String,String}
+
+`ENV` without the entry `Ncurses_jll` adds to `TERMINFO_DIRS` when it is
+loaded - appended, or the whole of it where there was none - which every
+program this process starts would otherwise carry, and every pane of a server
+one of them started: a `TERMINFO_DIRS` with no empty entry in it replaces the
+places the system's ncurses looks, so a pane's programs would read the
+artifact's database and not the system's.
+"""
+own_env() = drop_terminfo!(Dict{String,String}(ENV))
+
+function drop_terminfo!(env::Dict{String,String})
+    v = get(env, "TERMINFO_DIRS", nothing)
+    ti = try
+        joinpath(tmux_jll.Ncurses_jll.artifact_dir, "share", "terminfo")
+    catch
+        nothing
+    end
+    (v === nothing || ti === nothing) && return env
+    if v == ti
+        delete!(env, "TERMINFO_DIRS")
+    elseif endswith(v, ":" * ti)
+        env["TERMINFO_DIRS"] = chop(v; tail = length(ti) + 1)
+    end
+    env
+end
+
+"""
+    bundled_loader() -> String | Nothing
+
+The dynamic loader the bundled binary names, which runs it with the JLL's
+library path as an argument, `--library-path`, so nothing is added to its
+environment - glibc's loader and musl's both take it, and it leaves
+`/proc/self/exe` the loader, which tmux does not read. `nothing` off Linux, and
+for a binary that names no loader.
+"""
+const BUNDLED_LOADER = Ref{Union{Nothing,String}}()
+function bundled_loader()
+    isassigned(BUNDLED_LOADER) && return BUNDLED_LOADER[]
+    BUNDLED_LOADER[] = try
+        bin = bundled_tmux()
+        ld = Sys.islinux() && bin !== nothing ? elf_interp(bin) : nothing
+        ld !== nothing && isfile(ld) ? ld : nothing
+    catch
+        nothing
+    end
+end
+
+"""
+    elf_interp(path) -> String | Nothing
+
+The program interpreter an ELF executable names (`PT_INTERP`), or `nothing`
+for a file that is not one or names none: the loader the kernel would have run
+it with, which is the one that can run it by hand.
+"""
+function elf_interp(path::AbstractString)
+    open(path) do io
+        read(io, 4) == b"\x7fELF" || return nothing
+        class, order = read(io, UInt8), read(io, UInt8)
+        (class in (0x01, 0x02) && order in (0x01, 0x02)) || return nothing
+        wide = class == 0x02
+        fix(x) = order == 0x01 ? ltoh(x) : ntoh(x)
+        word(T, at) = (seek(io, at); fix(read(io, T)))
+        addr(at) = wide ? word(UInt64, at) : UInt64(word(UInt32, at))
+        phoff = addr(wide ? 0x20 : 0x1c)
+        size, count = word(UInt16, wide ? 0x36 : 0x2a), word(UInt16, wide ? 0x38 : 0x2c)
+        for i in 0:Int(count) - 1
+            ph = phoff + UInt64(i) * size
+            word(UInt32, ph) == 0x3 || continue                  # PT_INTERP
+            off, len = addr(ph + (wide ? 8 : 4)), addr(ph + (wide ? 32 : 16))
+            seek(io, off)
+            return rstrip(String(read(io, Int(len))), '\0')
+        end
+        nothing
+    end
 end
 
 """
@@ -597,7 +703,7 @@ A pane already dead when this is called shows its screen as before, and the
 hook has nothing to fire on: leaving it is tmux's detach, as it always was.
 """
 function mux_attach(name::AbstractString; suspend = f -> f())
-    cmd = mux_cmd("attach", string("-t=", name))
+    cmd = mux_cmd("attach", string("-t=", name); terminal = true)
     cmd === nothing && return false
     if !isempty(get(ENV, "TMUX", ""))
         # Spawned, never down the pipe: both are about the client that asked,

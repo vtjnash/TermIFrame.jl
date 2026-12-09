@@ -81,6 +81,43 @@ end
     end
 end
 
+@testset "what the JLLs add stays with tmux" begin
+    # A server copies the environment of the client that starts it into every
+    # pane, so what the bundled binary needs to run - its libraries, and the
+    # terminfo `Ncurses_jll` points at - must not be in that environment.
+    if bundled_tmux() === nothing
+        @info "no tmux_jll build for this platform; nothing of its to keep"
+    else
+        ti = joinpath(TermIFrame.tmux_jll.Ncurses_jll.artifact_dir, "share", "terminfo")
+        # What `Ncurses_jll` did to `ENV` is undone: the whole of it, or what
+        # it appended to the user's.
+        withenv("TERMINFO_DIRS" => ti) do
+            @test !haskey(TermIFrame.own_env(), "TERMINFO_DIRS")
+        end
+        withenv("TERMINFO_DIRS" => ":/mine:" * ti) do
+            @test TermIFrame.own_env()["TERMINFO_DIRS"] == ":/mine"
+        end
+        withenv("TERMINFO_DIRS" => "/mine") do
+            @test TermIFrame.own_env()["TERMINFO_DIRS"] == "/mine"
+        end
+        c = mux_cmd("-V")
+        @test !any(kv -> occursin(ti, kv), c.env)
+        if Sys.islinux()
+            # The library path is an argument, and the environment is ours.
+            jll = TermIFrame.tmux_jll.tmux()
+            libs = only(filter(startswith("LD_LIBRARY_PATH="), jll.env))
+            @test c.exec[2] == "--library-path" && c.exec[3] == libs[17:end]
+            @test !(libs in c.env)
+            @test isfile(TermIFrame.elf_interp(bundled_tmux()))
+            @test success(c)
+        end
+        # Except a client drawing on a terminal, which reads its description.
+        @test haskey(ENV, "TERMINFO_DIRS") && string("TERMINFO_DIRS=", ENV["TERMINFO_DIRS"]) in
+              mux_cmd("attach"; terminal = true).env
+    end
+    @test TermIFrame.elf_interp(@__FILE__) === nothing
+end
+
 @testset "no binary is an answer, not an error" begin
     # Every caller is on a keystroke path, so a missing binary has to become a
     # status line rather than a backtrace.
@@ -352,6 +389,28 @@ else
     # The prefix the sessions here are named under, and listed by.
     P = "tif"
 
+    @testset "a pane starts with the environment, not tmux's" begin
+        # A server of its own, so it is certainly one these commands started.
+        sock = string("tif-env-", getpid())
+        out = tempname()
+        try
+            @test success(mux_cmd("-L", sock, "-f", "/dev/null", "new-session", "-d",
+                                  "-s", "x", "sh", "-c", "env > $out.tmp; mv $out.tmp $out; sleep 60"))
+            for _ in 1:100
+                isfile(out) && break
+                sleep(0.05)
+            end
+            env = Dict(split(l, '='; limit = 2) for l in eachline(out) if occursin('=', l))
+            @test get(env, "LD_LIBRARY_PATH", nothing) == get(ENV, "LD_LIBRARY_PATH", nothing)
+            @test get(env, "PATH", nothing) == get(ENV, "PATH", nothing)
+            @test get(env, "TERMINFO_DIRS", nothing) ==
+                  get(TermIFrame.own_env(), "TERMINFO_DIRS", nothing)
+        finally
+            run(pipeline(ignorestatus(mux_cmd("-L", sock, "kill-server")); stderr = devnull))
+            rm(out; force = true)
+        end
+    end
+
     @testset "a child program in a box" begin
         n = mux_name(P, "test", "screen")
         mux_kill(n)
@@ -462,8 +521,12 @@ else
         mux_kill(x); mux_kill(o)
         @test first(mux_start(x, pwd(), "sleep 120"))
         # A client with a terminal, which a test has none of: a pane in a
-        # second session, attaching to the first. Its tty is the client's.
-        @test first(mux_start(o, pwd(), string("env -u TMUX ", mux_bin(), " attach -t=", x)))
+        # second session, attaching to the first. Its tty is the client's. The
+        # whole command `mux_cmd` runs, not the binary's path: a pane has
+        # none of what the bundled one needs to start.
+        a = mux_cmd("attach", "-t=" * x; terminal = true)
+        line = `env -u TMUX $(filter(startswith("TERMINFO_DIRS="), a.env)) $(a.exec)`
+        @test first(mux_start(o, pwd(), Base.shell_escape(line)))
         ask(n, f) = strip(last(mux("display", "-p", "-t", string("=", n, ":"), f)))
         clients(n) = ask(n, "#{session_attached_list}")
         dead(n) = ask(n, "#{pane_dead}") == "1"
