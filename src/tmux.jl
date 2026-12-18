@@ -39,18 +39,22 @@ The multiplexer binary, or `nothing` when there is none.
 `tmux_jll`'s, unless [`MUX_ENV`](@ref)'s variable names another - which is the
 deliberate override, and how a particular build gets tested.
 
-`PATH` is deliberately *not* consulted, and the reason is that consulting it
-would buy nothing. A tmux binary holds no sessions: they live in a server
-process addressed by a socket - `\$TMUX_TMPDIR/tmux-\$UID/default` by default - so
-any binary that opens that socket sees the same sessions, and a person's own
-`tmux ls` lists the ones started here whichever binary started them. The
-protocol version has been 8 for the whole of tmux 3.x, so the bundled client and
-an installed server talk to each other.
+`PATH` is deliberately *not* consulted: what it would cost is knowing what we
+are talking to. The commands here are version-sensitive in small ways -
+`capture-pane -e` keeps OSC 8 hyperlinks from 3.4 and drops the URL in 3.1c -
+and one known build is one set of behaviours to reason about instead of
+whatever is installed.
 
-What following `PATH` *would* cost is knowing what we are talking to. The
-commands here are version-sensitive in small ways - `capture-pane -e` keeps OSC 8
-hyperlinks from 3.4 and drops the URL in 3.1c - and one known build is one set of
-behaviours to reason about instead of whatever is installed.
+Nor is a binary on `PATH` one this can share a server with. The protocol
+version has been 8 since 2.x, but tmux 3.6 took OpenBSD's new imsg, whose
+header is `type, len, peerid, pid` in 32 bits each where it was `type`, a
+16-bit `len` and 16 bits of `flags`: an older client passing its stdin sets
+the flag that says a descriptor came with it, a newer server reads it as 64K
+of length and hangs up - `server exited unexpectedly`, from every command -
+and a newer client's descriptors never reach an older server, which only looks
+for one under that flag. So a host names a server of its own
+([`MUX_SOCKET`](@ref)), and what an installed tmux keeps on its own socket is
+not this package's.
 
 One thing this does not pin, and cannot: the *server* is what renders
 `capture-pane` and evaluates the formats, so where one is already running on that
@@ -78,7 +82,7 @@ no_mux() = isempty(get(ENV, MUX_ENV[], "")) ?
     "no tmux: \$$(MUX_ENV[]) names no file"
 
 """
-    mux_cmd(args...; terminal = false) -> Cmd | Nothing
+    mux_cmd(args...; terminal = false, socket = true) -> Cmd | Nothing
 
 The command that runs the multiplexer with `args` appended, or `nothing` when
 there is none to run. The same two places as [`mux_bin`](@ref), in the same
@@ -103,9 +107,14 @@ compiled-in place is the build machine's. Nothing else reads terminfo since
 tmux 3.2, when the client began sending the server what it read, so nothing
 else is given it - and that one never starts the server whose environment the
 panes get, since there is nothing to attach to until a server is running.
+
+`socket = false` leaves out [`MUX_SOCKET`](@ref): the binary as tmux, for a
+host that hands a person the command to run as their own.
 """
-function mux_cmd(args::AbstractString...; terminal::Bool = false)
+function mux_cmd(args::AbstractString...; terminal::Bool = false, socket::Bool = true)
     a = collect(String, args)
+    # First, so a caller's own `-L` comes after it, and tmux takes the last.
+    (socket && !isempty(MUX_SOCKET[])) && prepend!(a, ["-L", MUX_SOCKET[]])
     b = get(ENV, MUX_ENV[], "")
     isempty(b) || return isfile(b) ? setenv(`$b $a`, mux_env()) : nothing
     bundled_tmux() === nothing && return nothing
@@ -119,6 +128,22 @@ function mux_cmd(args::AbstractString...; terminal::Bool = false)
     # `mux_start` takes it out of the global environment.
     setenv(`$(jll.exec) $a`, merge!(env, tmux_only()))
 end
+
+"""
+The server every tmux this process runs talks to, by name: tmux's `-L`, a
+socket in `\$TMUX_TMPDIR/tmux-\$UID/` beside `default`. Empty for tmux's own
+choice, which is the server `\$TMUX` names, else `default`.
+
+A host that sets it has a server no binary but the one it runs ever starts:
+whatever is installed - a login's own `tmux`, byobu - keeps `default`, and the
+two never meet across tmux 3.6's change to the wire ([`mux_bin`](@ref)). It
+is fixed and not a version: a server is where the sessions are, and one named
+for each build would leave every session on the last one behind at an upgrade.
+The cost is a hand's `tmux ls`, which lists them only with `-L`, and a host run
+inside another server, which reaches its sessions by a nested attach and not
+by switching ([`mux_attach`](@ref)).
+"""
+const MUX_SOCKET = Ref("")
 
 """
 The variables a host hands every tmux this process runs, on top of `ENV`, as
@@ -803,11 +828,17 @@ read; full screen was for watching it run.
 
 A pane already dead when this is called shows its screen as before, and the
 hook has nothing to fire on: leaving it is tmux's detach, as it always was.
+
+Inside tmux means inside *the server the session is on* ([`mux_inside`](@ref)).
+Under [`MUX_SOCKET`](@ref) a host run in a pane of another server is outside
+ours, and attaches as from outside: nested, its terminal that pane's. It must
+not switch: a client of ours asking with that pane's `\$TMUX_PANE` is a pane of
+*our* server where the ids collide, and would move whichever client is on it.
 """
 function mux_attach(name::AbstractString; suspend = f -> f())
     cmd = mux_cmd("attach", string("-t=", name); terminal = true)
     cmd === nothing && return false
-    if !isempty(get(ENV, "TMUX", ""))
+    if mux_inside(name)
         # Spawned, never down the pipe: both are about the client that asked,
         # which a `display` with no target names as `switch-client` moves it.
         ok, tty = mux_spawn("display", "-p", "#{client_tty}")
@@ -817,8 +848,7 @@ function mux_attach(name::AbstractString; suspend = f -> f())
         # the next time it is - back by hand, or by this - the same answer
         # holds. It goes with the session.
         first(mux_spawn("switch-client", "-t=" * name)) && return true
-        # A session on another server cannot be switched to; fall through and
-        # try to attach, which will at least say why.
+        # Fall through and try to attach, which will at least say why.
     end
     tty = host_tty()
     set = mux_return_hook!(name, tty, "detach-client -t " * tty)
@@ -834,6 +864,23 @@ function mux_attach(name::AbstractString; suspend = f -> f())
     # another one - or a hand's, which is not ours to detach.
     set && mux_return_hook!(name, "", "")
     true
+end
+
+"""
+    mux_inside(name) -> Bool
+
+Whether this process runs in a pane of the server session `name` is on: `\$TMUX`
+is that server's socket, a comma, and more. tmux nests a client only by its tty
+being one of the server's panes, so a foreign pane attaches as any terminal
+does, and a client here that switched would be resolved by a pane id of the
+other server's.
+"""
+function mux_inside(name::AbstractString)
+    t = get(ENV, "TMUX", "")
+    isempty(t) && return false
+    # `-t name`, as in `mux_ring!`: `display` prints an empty line for `=name`.
+    ok, p = mux("display", "-p", "-t", String(name), "#{socket_path}")
+    ok && strip(p) == first(split(t, ','))
 end
 
 """

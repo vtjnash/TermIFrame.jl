@@ -49,12 +49,10 @@ end
 
 @testset "which binary, and why not the one on PATH" begin
     # The bundled one, unless the variable names another. `PATH` is not
-    # consulted: a tmux binary holds no sessions - they live in a server
-    # addressed by a socket, so any binary that opens it sees the same ones -
-    # and the protocol version has been 8 for the whole of tmux 3.x, so the
-    # bundled client and an installed server talk to each other. What is left is
-    # knowing which build we are talking to, and one is easier than whatever
-    # happens to be installed.
+    # consulted: knowing which build we are talking to is easier with one than
+    # with whatever happens to be installed - and since tmux 3.6 changed the
+    # message header under protocol 8, an installed one may not even talk to
+    # the server the bundled one started.
     withenv(MUX_ENV[] => nothing) do
         @test something(mux_bin(), "none") == something(bundled_tmux(), "none")
         # Even with something else first on `PATH`, which is the whole claim.
@@ -127,6 +125,29 @@ end
               mux_cmd("attach"; terminal = true).env
     end
     @test TermIFrame.elf_interp(@__FILE__) === nothing
+end
+
+@testset "a host's server is named before anything else" begin
+    # `-L` first, so a caller that names a server of its own after it is the
+    # one tmux takes - the last `-L` wins.
+    c = mux_cmd("ls")
+    if c !== nothing
+        @test !("-L" in c.exec)
+        TermIFrame.MUX_SOCKET[] = "tif-host"
+        try
+            a = mux_cmd("-L", "mine", "ls").exec
+            i = findfirst(==("-L"), a)
+            @test a[i:end] == ["-L", "tif-host", "-L", "mine", "ls"]
+            @test !("-L" in mux_cmd("ls"; socket = false).exec)
+            # And not inside it from a pane of some other server: `$TMUX` is
+            # that server's socket, which ours is not.
+            withenv("TMUX" => "/nonexistent/tmux-0/default,1,0") do
+                @test TermIFrame.mux_inside("anything") === false
+            end
+        finally
+            TermIFrame.MUX_SOCKET[] = ""
+        end
+    end
 end
 
 @testset "no binary is an answer, not an error" begin

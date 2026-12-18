@@ -73,7 +73,7 @@ import TermInput: WHEEL_ROWS
 # and the iframe itself.
 export mux_bin, no_mux, mux_name, mux_alive, mux_start, mux_kill, mux_tag!,
        mux_rename, mux_sessions, mux_list, MuxRow, mux_seen!, mux_ring!,
-       mux_attach, mux_bg!, MUX_ENV, MUX_SET, MUX_OLDER
+       mux_attach, mux_bg!, MUX_ENV, MUX_SOCKET, MUX_SET, MUX_OLDER
 export MuxClient, mux_wait, mux_pipe, mux_pipe_open, mux_pipe_close
 export IFrame, iframe, iframe_box, iframe_origin, iframe_sync!, iframe_cursor,
        iframe_note, iframe_rows, iframe_input!, iframe_discard!, iframe_send!,

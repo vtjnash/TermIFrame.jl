@@ -18,13 +18,14 @@ and an agent are the same amount of work, a program this does not know about is
 no work at all, and the child keeps running when you look away.
 
 You do not need tmux installed: `tmux_jll` is a dependency, and its binary is
-what this runs. `PATH` is deliberately not consulted — a tmux binary holds no
-sessions (they live in a server addressed by a socket, so `tmux ls` in your own
-shell lists the ones started here regardless), and the protocol version has been
-8 for the whole of tmux 3.x, so the bundled client and an installed server talk
-to each other anyway. What is left to gain is knowing which build you are
-talking to, and one known version beats whatever happens to be installed.
-`MUX_ENV[]`'s variable is the override.
+what this runs. `PATH` is deliberately not consulted: one known version beats
+whatever happens to be installed, and `MUX_ENV[]`'s variable is the override.
+Nor can an installed tmux share a server with it. The protocol version is still
+8, but tmux 3.6 changed the message header under it, and a client and a server
+on either side of that hang up on each other (`server exited unexpectedly`). So
+a host names a server of its own, `MUX_SOCKET[]` (tmux's `-L`), and your own
+`tmux` and byobu keep `default`; `tmux -L <name> ls` lists the sessions here,
+with a tmux of 3.6 or later.
 
 ```julia
 using TermIFrame
@@ -190,6 +191,7 @@ that asks.
 | | |
 |---|---|
 | `MUX_ENV[]` | the environment variable naming a tmux binary to use instead of the bundled `tmux_jll` one |
+| `MUX_SOCKET[]` | the server's socket name, tmux's `-L`: empty for tmux's own choice (`$TMUX`, else `default`). Set, a host inside another server attaches nested rather than switching |
 | `IFRAME_PREFIX` | the prefix byte, `^]` |
 
 ## Windows
